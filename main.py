@@ -11,14 +11,42 @@ from pathlib import Path
 import imagehash
 from PIL import Image
 import sys
+import argparse
+from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QLabel, QPushButton, 
                             QVBoxLayout, QHBoxLayout, QWidget, QFrame)
 from PyQt6.QtCore import QTimer, QThread, pyqtSignal, Qt
 from PyQt6.QtGui import QFont, QPalette, QColor, QPixmap, QScreen
 from extract_store import extract_store
 
+def preprocess_template_image(template_img):
+    """Apply preprocessing to template image to create variants"""
+    variants = []
+    
+    # Original template
+    pil_template = Image.fromarray(cv2.cvtColor(template_img, cv2.COLOR_BGR2RGB))
+    variants.append(pil_template)
+    
+    # Create greyed-out variant (simulate insufficient elixir state)
+    img_array = np.array(pil_template)
+    
+    # 1. Reduce brightness and contrast (greyed effect)
+    greyed = cv2.convertScaleAbs(img_array, alpha=0.6, beta=-30)
+    variants.append(Image.fromarray(greyed))
+    
+    # 2. Desaturate (more greyed effect)
+    grey = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
+    desaturated = cv2.cvtColor(grey, cv2.COLOR_GRAY2RGB)
+    variants.append(Image.fromarray(desaturated))
+    
+    # 3. Apply slight blur (common in greyed states)
+    blurred = cv2.GaussianBlur(img_array, (3, 3), 0)
+    variants.append(Image.fromarray(blurred))
+    
+    return variants
+
 def load_card_templates(cards_dir="cards"):
-    """Load all card templates from the cards directory"""
+    """Load all card templates from the cards directory with variants"""
     templates = {}
     
     if not Path(cards_dir).exists():
@@ -37,23 +65,28 @@ def load_card_templates(cards_dir="cards"):
             if card_image is None:
                 continue
             
-            # Calculate hash for template matching
-            pil_image = Image.fromarray(cv2.cvtColor(card_image, cv2.COLOR_BGR2RGB))
-            card_hash = str(imagehash.phash(pil_image))
+            # Create template variants
+            template_variants = preprocess_template_image(card_image)
             
-            # Extract card name from filename
+            # Calculate hashes for all variants
             card_name = card_file.stem.replace('-', ' ').replace('_', ' ').title()
+            for i, variant in enumerate(template_variants):
+                template_hash = str(imagehash.phash(variant))
+                
+                # Store template info with variant identifier
+                templates[template_hash] = {
+                    'name': card_name,  # Keep original name for display
+                    'variant': i,
+                    'image': card_image,
+                    'file_path': str(card_file)
+                }
             
-            templates[card_hash] = {
-                'name': card_name,
-                'image': card_image,
-                'file_path': str(card_file)
-            }
+            print(f"  ✓ Loaded {card_name} with {len(template_variants)} variants")
             
         except Exception as e:
             print(f"  ✗ Error loading {card_file}: {e}")
     
-    print(f"Loaded {len(templates)} card templates\n")
+    print(f"Loaded {len(templates)} template hashes from {len(card_files)} cards\n")
     return templates
 
 def detect_cards_in_screenshot(image_path, templates):
@@ -268,10 +301,19 @@ class DetectionWorker(QThread):
     """Worker thread for card detection"""
     card_detected = pyqtSignal(list)
     
-    def __init__(self, templates):
+    def __init__(self, templates, debug_mode=False, show_percentage=False):
         super().__init__()
         self.templates = templates
         self.running = True
+        self.debug_mode = debug_mode
+        self.show_percentage = show_percentage
+        self.debug_dir = Path("debug_screenshots")
+        if self.debug_mode:
+            self.debug_dir.mkdir(exist_ok=True)
+        
+        # Prediction smoothing - store last 3 predictions for each card
+        self.prediction_history = {1: [], 2: [], 3: []}
+        self.history_size = 3
         
     def run(self):
         """Main detection loop"""
@@ -300,11 +342,10 @@ class DetectionWorker(QThread):
                 # Detect cards using extract_store
                 detected_cards = self.detect_cards_from_screen(img, frame_count)
                 
-                # Only print when cards are detected
-                if detected_cards:
-                    print(f"Detected {len(detected_cards)} cards: {detected_cards}")
+                # Apply prediction smoothing
+                smoothed_cards = self.smooth_predictions(detected_cards)
                 
-                self.card_detected.emit(detected_cards)
+                self.card_detected.emit(smoothed_cards)
                 
                 self.msleep(500)  # Update every 500ms
                 
@@ -315,7 +356,6 @@ class DetectionWorker(QThread):
     def detect_cards_from_screen(self, screenshot, frame_count):
         """Detect cards from screen capture using extract_store"""
         # Save screenshot temporarily
-        from datetime import datetime
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         temp_screenshot_path = f"temp_screenshot_{timestamp}.png"
         cv2.imwrite(temp_screenshot_path, screenshot)
@@ -328,11 +368,16 @@ class DetectionWorker(QThread):
         # Process each extracted card
         for i, card_image in enumerate(card_images):
             if card_image is not None:
+                # Save debug screenshot if debug mode is enabled
+                if self.debug_mode and frame_count % 10 == 0:  # Save every 10 frames
+                    card_debug_path = self.debug_dir / f"card_{i+1}_{timestamp}.png"
+                    cv2.imwrite(str(card_debug_path), card_image)
+                    print(f"🃏 Debug: Saved card {i+1} to {card_debug_path}")
+                
                 # Compare with templates
-                best_match = self.compare_card_with_templates(card_image, i+1)
-                if best_match:
-                    detected_cards.append((i+1, best_match[0], best_match[2]))
-                    print(f"Card {i+1} matched: {best_match[0]} ({best_match[2]:.1f}%)")
+                matches = self.compare_card_with_templates(card_image, i+1)
+                if matches:
+                    detected_cards.append((i+1, matches))
         
         # Clean up temporary screenshot
         if Path(temp_screenshot_path).exists():
@@ -340,31 +385,126 @@ class DetectionWorker(QThread):
         
         return detected_cards
     
+    def preprocess_card_image(self, card_image):
+        """Apply multiple preprocessing techniques to handle greyed-out cards"""
+        processed_images = []
+        
+        # Original image
+        pil_card = Image.fromarray(cv2.cvtColor(card_image, cv2.COLOR_BGR2RGB))
+        processed_images.append(pil_card)
+        
+        # Brightness/contrast adjustment for greyed cards
+        import numpy as np
+        img_array = np.array(pil_card)
+        
+        # 1. Increase brightness and contrast
+        bright_contrast = cv2.convertScaleAbs(img_array, alpha=1.5, beta=30)
+        processed_images.append(Image.fromarray(bright_contrast))
+        
+        # 2. Gamma correction to brighten dark areas
+        gamma = 1.5
+        gamma_corrected = np.power(img_array / 255.0, 1/gamma) * 255
+        processed_images.append(Image.fromarray(gamma_corrected.astype(np.uint8)))
+        
+        # 3. Histogram equalization
+        img_yuv = cv2.cvtColor(img_array, cv2.COLOR_RGB2YUV)
+        img_yuv[:,:,0] = cv2.equalizeHist(img_yuv[:,:,0])
+        equalized = cv2.cvtColor(img_yuv, cv2.COLOR_YUV2RGB)
+        processed_images.append(Image.fromarray(equalized))
+        
+        # 4. Adaptive thresholding approach
+        gray = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
+        adaptive = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+        adaptive_rgb = cv2.cvtColor(adaptive, cv2.COLOR_GRAY2RGB)
+        processed_images.append(Image.fromarray(adaptive_rgb))
+        
+        return processed_images
+
     def compare_card_with_templates(self, card_image, card_number):
-        """Compare card with templates"""
+        """Compare card with templates using multiple preprocessing techniques"""
         try:
-            # Calculate hash for the card
-            pil_card = Image.fromarray(cv2.cvtColor(card_image, cv2.COLOR_BGR2RGB))
-            card_hash = str(imagehash.phash(pil_card))
+            # Get multiple preprocessed versions of the card
+            processed_images = self.preprocess_card_image(card_image)
             
-            # Compare with all templates
-            best_match = None
-            min_distance = float('inf')
+            # Calculate hashes for all preprocessed versions
+            card_hashes = []
+            for img in processed_images:
+                card_hash = str(imagehash.phash(img))
+                card_hashes.append(card_hash)
+            
+            # Compare with all templates and collect distances
+            matches = []
             
             for template_hash, template_info in self.templates.items():
-                distance = imagehash.hex_to_hash(card_hash) - imagehash.hex_to_hash(template_hash)
-                if distance < min_distance and distance <= 10:  # Threshold for matching
-                    min_distance = distance
-                    best_match = template_info
-            
-            if best_match:
+                min_distance = float('inf')
+                
+                # Find the best match across all preprocessed versions
+                for card_hash in card_hashes:
+                    distance = imagehash.hex_to_hash(card_hash) - imagehash.hex_to_hash(template_hash)
+                    min_distance = min(min_distance, distance)
+                
                 percentage = max(0.0, (1.0 - (min_distance / 64.0)) * 100)
-                return (best_match['name'], min_distance, percentage)
+                matches.append((template_info['name'], min_distance, percentage))
+            
+            # Sort by distance (lower is better)
+            matches.sort(key=lambda x: x[1])
+            
+            # Return top 5 matches
+            return matches[:5]
             
         except Exception as e:
             print(f"Card comparison error: {e}")
         
-        return None
+        return []
+    
+    def smooth_predictions(self, detected_cards):
+        """Apply smoothing to prevent flickering between known/unknown states"""
+        smoothed_cards = []
+        
+        for card_num, matches in detected_cards:
+            if matches:
+                top_match = matches[0]
+                confidence = top_match[2] / 100.0
+                
+                # Add current prediction to history
+                self.prediction_history[card_num].append({
+                    'name': top_match[0],
+                    'confidence': confidence,
+                    'percentage': top_match[2]
+                })
+                
+                # Keep only last N predictions
+                if len(self.prediction_history[card_num]) > self.history_size:
+                    self.prediction_history[card_num].pop(0)
+                
+                # Calculate smoothed prediction
+                history = self.prediction_history[card_num]
+                if len(history) >= 2:  # Need at least 2 predictions for smoothing
+                    # Get most common name in recent history
+                    name_counts = {}
+                    for pred in history:
+                        name = pred['name']
+                        name_counts[name] = name_counts.get(name, 0) + 1
+                    
+                    # Find most common name
+                    most_common_name = max(name_counts, key=name_counts.get)
+                    most_common_count = name_counts[most_common_name]
+                    
+                    # Only use smoothed prediction if we have consistency
+                    if most_common_count >= 2:  # At least 2 out of 3 predictions agree
+                        # Calculate average confidence for the most common name
+                        avg_confidence = sum(p['confidence'] for p in history if p['name'] == most_common_name) / most_common_count
+                        avg_percentage = avg_confidence * 100
+                        
+                        smoothed_cards.append((card_num, [(most_common_name, 0, avg_percentage)]))
+                    else:
+                        # Not enough consistency, use current prediction
+                        smoothed_cards.append((card_num, matches))
+                else:
+                    # Not enough history, use current prediction
+                    smoothed_cards.append((card_num, matches))
+        
+        return smoothed_cards
     
     def stop(self):
         """Stop the detection thread"""
@@ -375,9 +515,11 @@ class DetectionWorker(QThread):
 class CardOverlay(QMainWindow):
     """Real-time card detection overlay using PyQt"""
     
-    def __init__(self, templates):
+    def __init__(self, templates, debug_mode=False, show_percentage=False):
         super().__init__()
         self.templates = templates
+        self.debug_mode = debug_mode
+        self.show_percentage = show_percentage
         
         # Setup window
         self.setup_window()
@@ -386,7 +528,7 @@ class CardOverlay(QMainWindow):
         self.setup_gui()
         
         # Start detection worker
-        self.detection_worker = DetectionWorker(templates)
+        self.detection_worker = DetectionWorker(templates, debug_mode, show_percentage)
         self.detection_worker.card_detected.connect(self.update_display)
         self.detection_worker.start()
     
@@ -431,21 +573,35 @@ class CardOverlay(QMainWindow):
         card_widget.setFixedSize(400, 200)
         card_widget.move(int(geometry.width() * 0.2), int(geometry.height() * 0.85))
         
-        # Card labels
+        # Card labels with detailed display
         self.card_labels = []
         for i in range(3):
-            card_label = QLabel(f"Card {i+1}: Unknown")
-            card_label.setStyleSheet("""
+            # Main card label (big text for top match)
+            main_label = QLabel(f"Card {i+1}: Unknown")
+            main_label.setStyleSheet("""
                 QLabel {
                     color: white;
-                    font-size: 16px;
+                    font-size: 24px;
                     font-weight: bold;
                     background-color: transparent;
                     padding: 5px;
                 }
             """)
-            card_layout.addWidget(card_label)
-            self.card_labels.append(card_label)
+            card_layout.addWidget(main_label)
+            
+            # Secondary label (smaller text for other matches)
+            secondary_label = QLabel("")
+            secondary_label.setStyleSheet("""
+                QLabel {
+                    color: lightgray;
+                    font-size: 12px;
+                    background-color: transparent;
+                    padding: 2px 5px;
+                }
+            """)
+            card_layout.addWidget(secondary_label)
+            
+            self.card_labels.append((main_label, secondary_label))
         
         # Quit button (positioned in top-right corner)
         self.quit_button = QPushButton("Quit Overlay")
@@ -481,33 +637,66 @@ class CardOverlay(QMainWindow):
     def update_display(self, detected_cards):
         """Update the GUI display with detected cards"""
         # Clear previous results
-        for label in self.card_labels:
-            label.setText("Unknown")
-            label.setStyleSheet("""
+        for main_label, secondary_label in self.card_labels:
+            main_label.setText("Unknown")
+            secondary_label.setText("")
+            main_label.setStyleSheet("""
                 QLabel {
                     color: white;
-                    font-size: 16px;
+                    font-size: 24px;
                     font-weight: bold;
                     background-color: transparent;
                     padding: 5px;
                 }
             """)
+            secondary_label.setStyleSheet("""
+                QLabel {
+                    color: lightgray;
+                    font-size: 12px;
+                    background-color: transparent;
+                    padding: 2px 5px;
+                }
+            """)
         
         # Update with new results
-        for card_num, card_name, percentage in detected_cards:
-            if card_num <= 3:
-                color = "lime" if percentage > 60 else "yellow" if percentage > 40 else "red"
-                text = f"Card {card_num}: {card_name} ({percentage:.1f}%)"
-                self.card_labels[card_num-1].setText(text)
-                self.card_labels[card_num-1].setStyleSheet(f"""
-                    QLabel {{
-                        color: {color};
-                        font-size: 16px;
-                        font-weight: bold;
-                        background-color: transparent;
-                        padding: 5px;
-                    }}
-                """)
+        for card_num, matches in detected_cards:
+            if card_num <= 3 and matches:
+                top_match = matches[0]
+                confidence = top_match[2] / 100.0  # Convert percentage to decimal
+                
+                main_label, secondary_label = self.card_labels[card_num-1]
+                
+                # Show card name with optional percentage if confidence >= 80%
+                if confidence >= 0.8:
+                    if self.show_percentage:
+                        main_label.setText(f"Card {card_num}: {top_match[0]} ({top_match[2]:.1f}%)")
+                    else:
+                        main_label.setText(f"Card {card_num}: {top_match[0]}")
+                    
+                    # Color code based on confidence
+                    color = "lime" if confidence >= 0.8 else "yellow" if confidence >= 0.7 else "red"
+                    
+                    main_label.setStyleSheet(f"""
+                        QLabel {{
+                            color: {color};
+                            font-size: 24px;
+                            font-weight: bold;
+                            background-color: transparent;
+                            padding: 5px;
+                        }}
+                    """)
+                else:
+                    # Show "Unknown" for low confidence
+                    main_label.setText(f"Card {card_num}: Unknown")
+                    main_label.setStyleSheet("""
+                        QLabel {
+                            color: gray;
+                            font-size: 24px;
+                            font-weight: bold;
+                            background-color: transparent;
+                            padding: 5px;
+                        }
+                    """)
     
     def keyPressEvent(self, event):
         """Handle keyboard events"""
@@ -524,6 +713,14 @@ class CardOverlay(QMainWindow):
 
 def main():
     """Main function"""
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description='Merge Tactics AI Card Detection Overlay')
+    parser.add_argument('--debug', action='store_true', 
+                       help='Enable debug mode to save card screenshots')
+    parser.add_argument('--show-percentage', action='store_true',
+                       help='Show confidence percentages next to card names')
+    args = parser.parse_args()
+    
     print("=== Merge Tactics Real-time Card Detection ===\n")
     
     # Load card templates
@@ -534,15 +731,21 @@ def main():
         print("No card templates loaded. Exiting.")
         return
     
-    print(f"Loaded {len(templates)} card templates")
-    print("\nStarting real-time overlay...")
+    debug_status = " (DEBUG MODE)" if args.debug else ""
+    percentage_status = " (WITH PERCENTAGES)" if args.show_percentage else ""
+    print(f"\nStarting real-time overlay{debug_status}{percentage_status}...")
     print("The overlay will start automatically. Use 'Quit Overlay' button or ESC to exit.")
+    
+    if args.debug:
+        print("Debug mode: Card screenshots will be saved to 'debug_screenshots/' folder")
+    if args.show_percentage:
+        print("Percentage mode: Confidence percentages will be displayed next to card names")
     
     # Create PyQt application
     app = QApplication(sys.argv)
     
     # Create and show overlay
-    overlay = CardOverlay(templates)
+    overlay = CardOverlay(templates, args.debug, args.show_percentage)
     overlay.show()
     
     try:
